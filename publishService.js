@@ -182,4 +182,343 @@ async function uploadFacebookReel({
   }
 
   const finishRes = await axios.post(baseEndpoint, finishPayload, { timeout: 60000 });
-  if (
+  if (!finishRes.data?.success) {
+    throw new Error(`Meta finish trả về chưa thành công: ${JSON.stringify(finishRes.data)}`);
+  }
+
+  // Tùy chọn: Tự đăng bình luận đầu tiên sau khi Reel được xuất bản
+  let commentId = null;
+  let commentError = null;
+  if (pinnedComment && !scheduledPublishTime) {
+    try {
+      const commentRes = await axios.post(
+        `https://graph.facebook.com/${META_GRAPH_VERSION}/${videoId}/comments`,
+        {
+          message: pinnedComment,
+          access_token: pageAccessToken,
+        },
+        { timeout: 30000 }
+      );
+      commentId = commentRes.data?.id || null;
+    } catch (cErr) {
+      commentError = formatAxiosError(cErr);
+    }
+  }
+
+  return {
+    ok: true,
+    videoId,
+    postUrl: `https://www.facebook.com/reel/${videoId}`,
+    state: finishPayload.video_state,
+    commentId,
+    commentError,
+  };
+}
+
+/**
+ * Đẩy video nháp vào Hộp thư TikTok (Content Posting API v2 - FILE_UPLOAD).
+ * Scope bắt buộc: video.upload
+ * Lưu ý:
+ *   - Với video <= 64 MB (như Full HD 1080x1920 dưới ~7 MB), gửi 1 chunk duy nhất.
+ *   - Giới hạn TikTok: tối đa 5 bản nháp chờ xử lý trong 24 giờ và 6 request/phút/token.
+ */
+async function uploadTikTokInboxDraft({
+  filePath,
+  fileSize,
+  accessToken = TIKTOK_ACCESS_TOKEN,
+  checkStatus = true,
+}) {
+  if (!accessToken) {
+    throw new Error('Thiếu TIKTOK_ACCESS_TOKEN.');
+  }
+
+  const MAX_SINGLE_CHUNK = 64 * 1024 * 1024; // 64 MB
+  const chunkSize = fileSize <= MAX_SINGLE_CHUNK ? fileSize : 10 * 1024 * 1024;
+  const totalChunkCount = Math.ceil(fileSize / chunkSize);
+
+  // Bước 1: Khởi tạo upload vào Inbox (bản nháp)
+  const initRes = await axios.post(
+    'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',
+    {
+      source_info: {
+        source: 'FILE_UPLOAD',
+        video_size: fileSize,
+        chunk_size: chunkSize,
+        total_chunk_count: totalChunkCount,
+      },
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      timeout: 30000,
+    }
+  );
+
+  const initError = initRes.data?.error;
+  if (initError && initError.code && initError.code !== 'ok') {
+    throw new Error(`TikTok init lỗi [${initError.code}]: ${initError.message || ''}`.trim());
+  }
+
+  const { publish_id: publishId, upload_url: uploadUrl } = initRes.data?.data || {};
+  if (!publishId || !uploadUrl) {
+    throw new Error(`Không nhận được publish_id/upload_url từ TikTok: ${JSON.stringify(initRes.data)}`);
+  }
+
+  // Bước 2: Upload file binary bằng PUT theo từng chunk
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    for (let i = 0; i < totalChunkCount; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(start + chunkSize, fileSize) - 1;
+      const len = end - start + 1;
+
+      const buffer = Buffer.alloc(len);
+      fs.readSync(fd, buffer, 0, len, start);
+
+      await axios.put(uploadUrl, buffer, {
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(len),
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        timeout: 180000,
+      });
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // Bước 3 (tùy chọn): Kiểm tra trạng thái xử lý ngay sau khi upload
+  let status = 'PROCESSING_UPLOAD';
+  let statusError = null;
+  if (checkStatus) {
+    try {
+      const statusRes = await axios.post(
+        'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
+        { publish_id: publishId },
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          timeout: 30000,
+        }
+      );
+      status = statusRes.data?.data?.status || status;
+      if (statusRes.data?.data?.fail_reason) {
+        statusError = statusRes.data.data.fail_reason;
+      }
+    } catch (sErr) {
+      statusError = formatAxiosError(sErr);
+    }
+  }
+
+  return {
+    ok: true,
+    publishId,
+    status,
+    statusError,
+    note: 'Đã đẩy vào Hộp thư TikTok — mở app TikTok để gắn caption và bấm Đăng.',
+  };
+}
+
+/**
+ * Gửi thông báo kết quả về Telegram Bot.
+ */
+async function sendTelegramNotification(text, botToken = TELEGRAM_BOT_TOKEN, chatId = TELEGRAM_CHAT_ID) {
+  if (!botToken || !chatId) {
+    console.warn('[Telegram] Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID, bỏ qua thông báo.');
+    return { sent: false };
+  }
+  await axios.post(
+    `https://api.telegram.org/bot${botToken}/sendMessage`,
+    {
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+    },
+    { timeout: 15000 }
+  );
+  return { sent: true };
+}
+
+/**
+ * Hàm điều phối chính: tải video từ Google Drive -> đẩy độc lập FB Reels & TikTok Inbox ->
+ * báo Telegram -> xóa file tạm.
+ *
+ * @param {object} job
+ * @param {string} job.jobId            Mã dòng/bài từ Google Sheets (dùng chống đăng trùng)
+ * @param {string} job.title            Tiêu đề bài viết / video
+ * @param {string} job.driveFileId      File ID hoặc URL chia sẻ Google Drive
+ * @param {string} [job.fbCaption]      Caption đăng Facebook Reels
+ * @param {string} [job.pinnedComment]  Bình luận đầu tiên trên Facebook
+ * @param {string} [job.tiktokCaption]  Gợi ý caption TikTok (gửi kèm Telegram để copy nhanh)
+ * @param {number} [job.scheduledPublishTime] Unix timestamp (giây) nếu hẹn giờ FB
+ * @param {object} [job.channels]       { facebook: true, tiktok: true }
+ */
+async function publishApprovedVideo(job) {
+  const {
+    jobId,
+    title = 'Video không tiêu đề',
+    driveFileId,
+    fbCaption = '',
+    pinnedComment = '',
+    tiktokCaption = '',
+    scheduledPublishTime = null,
+    channels = { facebook: true, tiktok: true },
+  } = job || {};
+
+  const lockKey = jobId || driveFileId;
+  if (!lockKey) {
+    throw new Error('Cần truyền jobId hoặc driveFileId.');
+  }
+  if (inFlightJobs.has(lockKey)) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: `Job ${lockKey} đang được xử lý, bỏ qua để tránh đăng trùng.`,
+    };
+  }
+
+  inFlightJobs.add(lockKey);
+  const tempPath = path.join(os.tmpdir(), `omnialert_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`);
+
+  const result = {
+    jobId: lockKey,
+    title,
+    drive: null,
+    facebook: { attempted: Boolean(channels.facebook), ok: false },
+    tiktok: { attempted: Boolean(channels.tiktok), ok: false },
+  };
+
+  try {
+    // 1. Tải video từ Google Drive về file tạm
+    const downloaded = await downloadFromGoogleDrive(driveFileId, tempPath);
+    result.drive = {
+      fileId: downloaded.fileId,
+      fileSizeMB: Number((downloaded.fileSize / (1024 * 1024)).toFixed(2)),
+    };
+
+    // 2. Đăng song song nhưng độc lập lỗi từng kênh (Facebook lỗi không kéo sập TikTok)
+    const tasks = [];
+
+    if (channels.facebook) {
+      tasks.push(
+        uploadFacebookReel({
+          filePath: downloaded.filePath,
+          fileSize: downloaded.fileSize,
+          caption: fbCaption,
+          pinnedComment,
+          scheduledPublishTime,
+        })
+          .then((fbRes) => {
+            result.facebook = { attempted: true, ...fbRes };
+          })
+          .catch((fbErr) => {
+            result.facebook = {
+              attempted: true,
+              ok: false,
+              error: formatAxiosError(fbErr),
+            };
+          })
+      );
+    }
+
+    if (channels.tiktok) {
+      tasks.push(
+        uploadTikTokInboxDraft({
+          filePath: downloaded.filePath,
+          fileSize: downloaded.fileSize,
+        })
+          .then((ttRes) => {
+            result.tiktok = { attempted: true, ...ttRes };
+          })
+          .catch((ttErr) => {
+            result.tiktok = {
+              attempted: true,
+              ok: false,
+              error: formatAxiosError(ttErr),
+            };
+          })
+      );
+    }
+
+    await Promise.all(tasks);
+
+    // 3. Tạo nội dung báo cáo Telegram
+    const lines = [
+      `📢 Kết quả đăng bài: ${title}`,
+      `🗂 Mã bài: ${lockKey} | Dung lượng: ${result.drive.fileSizeMB} MB`,
+      '',
+    ];
+
+    if (result.facebook.attempted) {
+      if (result.facebook.ok) {
+        lines.push(`✅ Facebook Reels (${result.facebook.state}): ${result.facebook.postUrl}`);
+        if (result.facebook.commentId) {
+          lines.push(`   ↳ Đã đăng bình luận đầu tiên (ID: ${result.facebook.commentId})`);
+        } else if (result.facebook.commentError) {
+          lines.push(`   ↳ Lưu ý: bình luận đầu tiên lỗi (${result.facebook.commentError})`);
+        }
+      } else {
+        lines.push(`❌ Facebook Reels lỗi: ${result.facebook.error}`);
+      }
+    }
+
+    if (result.tiktok.attempted) {
+      if (result.tiktok.ok) {
+        lines.push(`✅ TikTok Inbox Draft: Đã đẩy vào Hộp thư (${result.tiktok.status})`);
+        lines.push(`   ↳ publish_id: ${result.tiktok.publishId}`);
+        if (result.tiktok.statusError) {
+          lines.push(`   ↳ Lưu ý kiểm tra trạng thái: ${result.tiktok.statusError}`);
+        }
+        if (tiktokCaption) {
+          lines.push(`   ↳ Caption TikTok gợi ý:\n${tiktokCaption}`);
+        }
+      } else {
+        lines.push(`❌ TikTok lỗi: ${result.tiktok.error}`);
+      }
+    }
+
+    try {
+      await sendTelegramNotification(lines.join('\n'));
+    } catch (tgErr) {
+      console.error('[Telegram] Gửi thông báo thất bại:', formatAxiosError(tgErr));
+    }
+
+    return result;
+  } catch (driveErr) {
+    const errMsg = formatAxiosError(driveErr);
+    result.error = errMsg;
+    try {
+      await sendTelegramNotification(
+        `❌ Lỗi tải video từ Google Drive\nTiêu đề: ${title}\nMã bài: ${lockKey}\nChi tiết: ${errMsg}`
+      );
+    } catch (tgErr) {
+      console.error('[Telegram] Gửi thông báo lỗi thất bại:', formatAxiosError(tgErr));
+    }
+    return result;
+  } finally {
+    inFlightJobs.delete(lockKey);
+    if (fs.existsSync(tempPath)) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch (_) {
+        // Bỏ qua lỗi xóa file tạm
+      }
+    }
+  }
+}
+
+module.exports = {
+  extractDriveFileId,
+  downloadFromGoogleDrive,
+  uploadFacebookReel,
+  uploadTikTokInboxDraft,
+  sendTelegramNotification,
+  publishApprovedVideo,
+};
