@@ -1,0 +1,13 @@
+{
+  "name": "ptd-autoflow-backend",
+  "version": "1.0.0",
+  "description": "Backend Node.js tự động tải video Google Drive, đăng Facebook Reels v27.0, đẩy nháp TikTok Inbox và báo Telegram.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "express": "^4.21.2"
+  }
+}
