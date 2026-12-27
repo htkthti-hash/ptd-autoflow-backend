@@ -78,7 +78,7 @@ async function callGemini(apiKey, modelName, prompt) {
         responseMimeType: 'application/json',
       },
     },
-    { timeout: 15000, validateStatus: () => true }
+    { timeout: 30000, validateStatus: () => true }
   );
 }
 
@@ -123,28 +123,43 @@ async function generateAiReply(userMessage, sourceType) {
     '- "reason": lý do ngắn gọn (vd: "Hỏi trả góp", "Hỏi địa chỉ", "Để lại SĐT")',
   ].join('\n');
 
-  let activeModel = cachedGeminiModel || 'gemini-2.5-flash';
-  let res = await callGemini(apiKey, activeModel, prompt);
+  let activeModel = cachedGeminiModel || String(process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+  let res = null;
+  try {
+    res = await callGemini(apiKey, activeModel, prompt);
+  } catch (err) {
+    console.warn(`[GEMINI] Lỗi gọi model ${activeModel}: ${err.message}`);
+    res = { status: 504, data: {} };
+  }
 
-  if (res.status === 404 || res.status === 400) {
+  if (res.status === 404 || res.status === 400 || res.status >= 500) {
     cachedGeminiModel = null;
-    const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
-    const listRes = await axios.get(listUrl, { timeout: 10000, validateStatus: () => true });
-    if (listRes.status === 200 && Array.isArray(listRes.data?.models)) {
-      const candidates = listRes.data.models
-        .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-        .map((m) => sanitizeModelName(m.name))
-        .filter((n) => n && n !== activeModel && !/embedding|tts|imagen|veo|aqa|robotics|computer-use|vision|bisect/i.test(n))
-        .sort((a, b) => scoreModel(b) - scoreModel(a));
+    try {
+      const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+      const listRes = await axios.get(listUrl, { timeout: 10000, validateStatus: () => true });
+      if (listRes.status === 200 && Array.isArray(listRes.data?.models)) {
+        const candidates = listRes.data.models
+          .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map((m) => sanitizeModelName(m.name))
+          .filter((n) => n && n !== activeModel && !/embedding|tts|imagen|veo|aqa|robotics|computer-use|vision|bisect/i.test(n))
+          .sort((a, b) => scoreModel(b) - scoreModel(a));
 
-      for (const candidate of candidates.slice(0, 8)) {
-        res = await callGemini(apiKey, candidate, prompt);
-        if (res.status >= 200 && res.status < 300) {
-          cachedGeminiModel = candidate;
-          activeModel = candidate;
-          break;
+        for (const candidate of candidates.slice(0, 6)) {
+          try {
+            res = await callGemini(apiKey, candidate, prompt);
+            if (res.status >= 200 && res.status < 300) {
+              cachedGeminiModel = candidate;
+              activeModel = candidate;
+              console.log(`[GEMINI] Đã chọn model hoạt động: ${candidate}`);
+              break;
+            }
+          } catch (err) {
+            console.warn(`[GEMINI] Lỗi thử model ${candidate}: ${err.message}`);
+          }
         }
       }
+    } catch (err) {
+      console.warn('[GEMINI] Lỗi lấy danh sách model:', err.message);
     }
   }
 
@@ -210,7 +225,10 @@ async function replyMessenger(recipientId, text) {
         validateStatus: () => true,
       }
     );
-    if (res.status >= 200 && res.status < 300) return true;
+    if (res.status >= 200 && res.status < 300) {
+      console.log('[FB REPLY] Đã gửi trả lời OK tới:', recipientId);
+      return true;
+    }
     console.error('Lỗi reply Messenger:', res.status, JSON.stringify(res.data).slice(0, 200));
     return false;
   } catch (err) {
@@ -232,7 +250,10 @@ async function replyComment(commentId, text) {
         validateStatus: () => true,
       }
     );
-    if (res.status >= 200 && res.status < 300) return true;
+    if (res.status >= 200 && res.status < 300) {
+      console.log('[FB COMMENT REPLY] Đã trả lời bình luận OK:', commentId);
+      return true;
+    }
     console.error('Lỗi reply Comment:', res.status, JSON.stringify(res.data).slice(0, 200));
     return false;
   } catch (err) {
