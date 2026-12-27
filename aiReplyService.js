@@ -178,13 +178,17 @@ async function generateAiReply(userMessage, sourceType) {
 async function sendTelegramAlert(text) {
   const botToken = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const chatId = String(process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatId) return;
+  if (!botToken || !chatId) {
+    console.warn('[TELEGRAM] Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.');
+    return;
+  }
   try {
     await axios.post(
       `https://api.telegram.org/bot${botToken}/sendMessage`,
       { chat_id: chatId, text, disable_web_page_preview: true },
       { timeout: 10000 }
     );
+    console.log('[TELEGRAM] Đã gửi cảnh báo khách nóng thành công.');
   } catch (err) {
     console.error('Lỗi gửi Telegram:', err.message);
   }
@@ -244,6 +248,7 @@ async function handleIncomingItem({ sourceType, eventId, senderId, senderName, t
   if (!rememberId(eventId)) return;           // chống trùng khi Meta gửi lại webhook
 
   const ai = await generateAiReply(text, sourceType);
+  console.log(`[AI] ${sourceType} từ ${senderId || 'N/A'}: "${String(text).slice(0, 80)}" => needsHuman=${ai.needsHuman} (${ai.reason})`);
   const autoReplyEnabled = String(process.env.AI_AUTO_REPLY_ENABLED || 'true').toLowerCase() !== 'false';
   let replied = false;
 
