@@ -30,6 +30,8 @@ const TIKTOK_CLIENT_KEY = process.env.TIKTOK_CLIENT_KEY || '';
 const TIKTOK_CLIENT_SECRET = process.env.TIKTOK_CLIENT_SECRET || '';
 let cachedTikTokAccessToken = process.env.TIKTOK_ACCESS_TOKEN || '';
 let cachedTikTokRefreshToken = process.env.TIKTOK_REFRESH_TOKEN || '';
+const TIKTOK_PUBLISH_MODE = String(process.env.TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase(); // 'inbox' hoặc 'direct'
+const TIKTOK_PRIVACY_LEVEL = String(process.env.TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase(); // 'SELF_ONLY' khi chưa duyệt, 'PUBLIC_TO_EVERYONE' sau khi duyệt
 
 async function refreshTikTokAccessToken() {
   if (!TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET || !cachedTikTokRefreshToken) {
@@ -374,6 +376,144 @@ async function uploadTikTokInboxDraft({
 }
 
 /**
+ * Tự động đăng thẳng video lên TikTok (Content Posting API v2 - Direct Post / FILE_UPLOAD).
+ * Scope bắt buộc: video.publish
+ * Lưu ý:
+ *   - Chưa qua Audit / đang dùng Sandbox: BẮT BUỘC privacyLevel = 'SELF_ONLY'.
+ *   - Sau khi TikTok duyệt Production: đặt TIKTOK_PRIVACY_LEVEL=PUBLIC_TO_EVERYONE trên Render.
+ */
+async function uploadTikTokDirectPost({
+  filePath,
+  fileSize,
+  caption = '',
+  privacyLevel = TIKTOK_PRIVACY_LEVEL,
+  accessToken = cachedTikTokAccessToken,
+  checkStatus = true,
+  _retried = false,
+}) {
+  if (!accessToken) {
+    if (!_retried && cachedTikTokRefreshToken && TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokDirectPost({ filePath, fileSize, caption, privacyLevel, accessToken: fresh, checkStatus, _retried: true });
+    }
+    throw new Error('Thiếu TIKTOK_ACCESS_TOKEN.');
+  }
+
+  const MAX_SINGLE_CHUNK = 64 * 1024 * 1024;
+  const chunkSize = fileSize <= MAX_SINGLE_CHUNK ? fileSize : 10 * 1024 * 1024;
+  const totalChunkCount = Math.ceil(fileSize / chunkSize);
+  const safeTitle = String(caption || '').trim().slice(0, 2200);
+
+  let initRes;
+  try {
+    initRes = await axios.post(
+      'https://open.tiktokapis.com/v2/post/publish/video/init/',
+      {
+        post_info: {
+          title: safeTitle,
+          privacy_level: privacyLevel || 'SELF_ONLY',
+          disable_duet: false,
+          disable_comment: false,
+          disable_stitch: false,
+        },
+        source_info: {
+          source: 'FILE_UPLOAD',
+          video_size: fileSize,
+          chunk_size: chunkSize,
+          total_chunk_count: totalChunkCount,
+        },
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        timeout: 30000,
+      }
+    );
+  } catch (err) {
+    const code = err?.response?.data?.error?.code;
+    const status = err?.response?.status;
+    if (!_retried && (status === 401 || code === 'access_token_invalid') && cachedTikTokRefreshToken) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokDirectPost({ filePath, fileSize, caption, privacyLevel, accessToken: fresh, checkStatus, _retried: true });
+    }
+    throw err;
+  }
+
+  const initError = initRes.data?.error;
+  if (initError && initError.code && initError.code !== 'ok') {
+    if (!_retried && initError.code === 'access_token_invalid' && cachedTikTokRefreshToken) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokDirectPost({ filePath, fileSize, caption, privacyLevel, accessToken: fresh, checkStatus, _retried: true });
+    }
+    throw new Error(`TikTok direct init lỗi [${initError.code}]: ${initError.message || ''}`.trim());
+  }
+
+  const { publish_id: publishId, upload_url: uploadUrl } = initRes.data?.data || {};
+  if (!publishId || !uploadUrl) {
+    throw new Error(`Không nhận được publish_id/upload_url từ TikTok: ${JSON.stringify(initRes.data)}`);
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    for (let i = 0; i < totalChunkCount; i++) {
+      const start = i * chunkSize;
+      const end = Math.min(start + chunkSize, fileSize) - 1;
+      const len = end - start + 1;
+      const buffer = Buffer.alloc(len);
+      fs.readSync(fd, buffer, 0, len, start);
+      await axios.put(uploadUrl, buffer, {
+        headers: {
+          'Content-Type': 'video/mp4',
+          'Content-Length': String(len),
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        timeout: 180000,
+      });
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let status = 'PROCESSING_UPLOAD';
+  let statusError = null;
+  if (checkStatus) {
+    try {
+      const statusRes = await axios.post(
+        'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
+        { publish_id: publishId },
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+          },
+          timeout: 30000,
+        }
+      );
+      status = statusRes.data?.data?.status || status;
+      if (statusRes.data?.data?.fail_reason) {
+        statusError = statusRes.data.data.fail_reason;
+      }
+    } catch (sErr) {
+      statusError = formatAxiosError(sErr);
+    }
+  }
+
+  return {
+    ok: true,
+    mode: 'direct',
+    privacyLevel: privacyLevel || 'SELF_ONLY',
+    publishId,
+    status,
+    statusError,
+    note: `Đã đăng thẳng lên TikTok (${privacyLevel || 'SELF_ONLY'}).`,
+  };
+}
+
+/**
  * Gửi thông báo kết quả về Telegram Bot.
  */
 async function sendTelegramNotification(text, botToken = TELEGRAM_BOT_TOKEN, chatId = TELEGRAM_CHAT_ID) {
@@ -476,11 +616,19 @@ async function publishApprovedVideo(job) {
     }
 
     if (channels.tiktok) {
+      const ttTask = TIKTOK_PUBLISH_MODE === 'direct'
+        ? uploadTikTokDirectPost({
+            filePath: downloaded.filePath,
+            fileSize: downloaded.fileSize,
+            caption: tiktokCaption || fbCaption || title,
+            privacyLevel: TIKTOK_PRIVACY_LEVEL,
+          })
+        : uploadTikTokInboxDraft({
+            filePath: downloaded.filePath,
+            fileSize: downloaded.fileSize,
+          });
       tasks.push(
-        uploadTikTokInboxDraft({
-          filePath: downloaded.filePath,
-          fileSize: downloaded.fileSize,
-        })
+        ttTask
           .then((ttRes) => {
             result.tiktok = { attempted: true, ...ttRes };
           })
@@ -518,7 +666,10 @@ async function publishApprovedVideo(job) {
 
     if (result.tiktok.attempted) {
       if (result.tiktok.ok) {
-        lines.push(`✅ TikTok Inbox Draft: Đã đẩy vào Hộp thư (${result.tiktok.status})`);
+        const ttLabel = result.tiktok.mode === 'direct'
+          ? `TikTok Direct Post (${result.tiktok.privacyLevel})`
+          : 'TikTok Inbox Draft: Đã đẩy vào Hộp thư';
+        lines.push(`✅ ${ttLabel} (${result.tiktok.status})`);
         lines.push(`   ↳ publish_id: ${result.tiktok.publishId}`);
         if (result.tiktok.statusError) {
           lines.push(`   ↳ Lưu ý kiểm tra trạng thái: ${result.tiktok.statusError}`);
@@ -566,6 +717,7 @@ module.exports = {
   downloadFromGoogleDrive,
   uploadFacebookReel,
   uploadTikTokInboxDraft,
+  uploadTikTokDirectPost,
   sendTelegramNotification,
   publishApprovedVideo,
 };

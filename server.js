@@ -41,7 +41,7 @@ const TIKTOK_REDIRECT_URI = String(
   process.env.TIKTOK_REDIRECT_URI ||
     'https://ptd-autoflow-backend.onrender.com/auth/tiktok/callback'
 ).trim();
-const TIKTOK_SCOPES = String(process.env.TIKTOK_SCOPES || 'user.info.basic,video.upload').trim();
+const TIKTOK_SCOPES = String(process.env.TIKTOK_SCOPES || 'user.info.basic,video.upload,video.publish').trim();
 
 // Lưu tạm state chống CSRF trong 15 phút
 const pendingTikTokStates = new Map();
@@ -95,9 +95,20 @@ app.get('/', (req, res) => {
       'GET /privacy',
     ],
     tiktokOAuthReady: Boolean(TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET),
+    tiktokPublishMode: String(process.env.TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase(),
+    tiktokPrivacyLevel: String(process.env.TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase(),
     omniChatForward: OMNICHAT_FORWARD_URL && OMNICHAT_FORWARD_URL.toLowerCase() !== 'off',
   });
 });
+
+// Hỗ trợ xác minh quyền sở hữu URL trên TikTok Developers (khi gửi duyệt Production)
+const TIKTOK_VERIFY_FILE_NAME = String(process.env.TIKTOK_VERIFY_FILE_NAME || '').trim().replace(/^\/+/, '');
+const TIKTOK_VERIFY_FILE_CONTENT = String(process.env.TIKTOK_VERIFY_FILE_CONTENT || '').trim();
+if (TIKTOK_VERIFY_FILE_NAME && TIKTOK_VERIFY_FILE_CONTENT) {
+  app.get(`/${TIKTOK_VERIFY_FILE_NAME}`, (req, res) => {
+    res.type('text/plain').send(TIKTOK_VERIFY_FILE_CONTENT);
+  });
+}
 
 // Trang Điều khoản dịch vụ & Chính sách bảo mật cơ bản cho ứng dụng nội bộ TikTok
 app.get('/terms', (req, res) => {
