@@ -26,7 +26,34 @@ const axios = require('axios');
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
 const FB_PAGE_ID = process.env.FB_PAGE_ID;
 const FB_PAGE_ACCESS_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN;
-const TIKTOK_ACCESS_TOKEN = process.env.TIKTOK_ACCESS_TOKEN;
+const TIKTOK_CLIENT_KEY = process.env.TIKTOK_CLIENT_KEY || '';
+const TIKTOK_CLIENT_SECRET = process.env.TIKTOK_CLIENT_SECRET || '';
+let cachedTikTokAccessToken = process.env.TIKTOK_ACCESS_TOKEN || '';
+let cachedTikTokRefreshToken = process.env.TIKTOK_REFRESH_TOKEN || '';
+
+async function refreshTikTokAccessToken() {
+  if (!TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET || !cachedTikTokRefreshToken) {
+    throw new Error('Không thể tự gia hạn TikTok token (thiếu TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET / TIKTOK_REFRESH_TOKEN).');
+  }
+  const form = new URLSearchParams({
+    client_key: TIKTOK_CLIENT_KEY,
+    client_secret: TIKTOK_CLIENT_SECRET,
+    grant_type: 'refresh_token',
+    refresh_token: cachedTikTokRefreshToken,
+  });
+  const res = await axios.post('https://open.tiktokapis.com/v2/oauth/token/', form.toString(), {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    timeout: 30000,
+  });
+  const data = res.data || {};
+  if (!data.access_token) {
+    throw new Error(`Làm mới TikTok token thất bại: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+  cachedTikTokAccessToken = data.access_token;
+  if (data.refresh_token) cachedTikTokRefreshToken = data.refresh_token;
+  console.log('[TIKTOK] Đã tự làm mới access_token thành công.');
+  return cachedTikTokAccessToken;
+}
 const GOOGLE_DRIVE_API_KEY = process.env.GOOGLE_DRIVE_API_KEY;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -225,10 +252,15 @@ async function uploadFacebookReel({
 async function uploadTikTokInboxDraft({
   filePath,
   fileSize,
-  accessToken = TIKTOK_ACCESS_TOKEN,
+  accessToken = cachedTikTokAccessToken,
   checkStatus = true,
+  _retried = false,
 }) {
   if (!accessToken) {
+    if (!_retried && cachedTikTokRefreshToken && TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokInboxDraft({ filePath, fileSize, accessToken: fresh, checkStatus, _retried: true });
+    }
     throw new Error('Thiếu TIKTOK_ACCESS_TOKEN.');
   }
 
@@ -236,28 +268,43 @@ async function uploadTikTokInboxDraft({
   const chunkSize = fileSize <= MAX_SINGLE_CHUNK ? fileSize : 10 * 1024 * 1024;
   const totalChunkCount = Math.ceil(fileSize / chunkSize);
 
-  // Bước 1: Khởi tạo upload vào Inbox (bản nháp)
-  const initRes = await axios.post(
-    'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',
-    {
-      source_info: {
-        source: 'FILE_UPLOAD',
-        video_size: fileSize,
-        chunk_size: chunkSize,
-        total_chunk_count: totalChunkCount,
+  // Bước 1: Khởi tạo upload vào Inbox (bản nháp) — tự gia hạn nếu token hết hạn
+  let initRes;
+  try {
+    initRes = await axios.post(
+      'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/',
+      {
+        source_info: {
+          source: 'FILE_UPLOAD',
+          video_size: fileSize,
+          chunk_size: chunkSize,
+          total_chunk_count: totalChunkCount,
+        },
       },
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-      },
-      timeout: 30000,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+        },
+        timeout: 30000,
+      }
+    );
+  } catch (err) {
+    const code = err?.response?.data?.error?.code;
+    const status = err?.response?.status;
+    if (!_retried && (status === 401 || code === 'access_token_invalid') && cachedTikTokRefreshToken) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokInboxDraft({ filePath, fileSize, accessToken: fresh, checkStatus, _retried: true });
     }
-  );
+    throw err;
+  }
 
   const initError = initRes.data?.error;
   if (initError && initError.code && initError.code !== 'ok') {
+    if (!_retried && initError.code === 'access_token_invalid' && cachedTikTokRefreshToken) {
+      const fresh = await refreshTikTokAccessToken();
+      return uploadTikTokInboxDraft({ filePath, fileSize, accessToken: fresh, checkStatus, _retried: true });
+    }
     throw new Error(`TikTok init lỗi [${initError.code}]: ${initError.message || ''}`.trim());
   }
 
