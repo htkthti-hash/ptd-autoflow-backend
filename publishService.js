@@ -20,6 +20,10 @@ let cachedTikTokAccessToken = process.env.TIKTOK_ACCESS_TOKEN || '';
 let cachedTikTokRefreshToken = process.env.TIKTOK_REFRESH_TOKEN || '';
 const TIKTOK_PUBLISH_MODE = String(process.env.TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase();
 const TIKTOK_PRIVACY_LEVEL = String(process.env.TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase();
+const YOUTUBE_CLIENT_ID = String(process.env.YOUTUBE_CLIENT_ID || '').trim();
+const YOUTUBE_CLIENT_SECRET = String(process.env.YOUTUBE_CLIENT_SECRET || '').trim();
+const YOUTUBE_DEFAULT_PRIVACY = String(process.env.YOUTUBE_PRIVACY_LEVEL || 'private').trim().toLowerCase();
+
 const GOOGLE_DRIVE_API_KEY = process.env.GOOGLE_DRIVE_API_KEY;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -72,6 +76,11 @@ function resolveChannelConfig(accountId = 'ptd3_main', inlineConfig = null) {
     tiktokRefreshToken: ttRefresh,
     tiktokPublishMode: String(inline.tiktokPublishMode || envCfg.tiktokPublishMode || TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase(),
     tiktokPrivacyLevel: String(inline.tiktokPrivacyLevel || envCfg.tiktokPrivacyLevel || TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase(),
+    youtubeRefreshToken: String(inline.youtubeRefreshToken || envCfg.youtubeRefreshToken || '').trim(),
+    youtubePrivacyLevel: ['public', 'unlisted', 'private'].includes(String(inline.youtubePrivacyLevel || '').trim().toLowerCase())
+      ? String(inline.youtubePrivacyLevel).trim().toLowerCase()
+      : (['public', 'unlisted', 'private'].includes(YOUTUBE_DEFAULT_PRIVACY) ? YOUTUBE_DEFAULT_PRIVACY : 'private'),
+    youtubeChannelTitle: String(inline.youtubeChannelTitle || '').trim(),
   };
 }
 
@@ -426,6 +435,108 @@ async function uploadTikTokDirectPost({
   return { ok: true, mode: 'direct', privacyLevel: privacyLevel || 'SELF_ONLY', publishId, status, statusError };
 }
 
+
+async function refreshYouTubeAccessToken(refreshToken) {
+  if (!YOUTUBE_CLIENT_ID || !YOUTUBE_CLIENT_SECRET) {
+    throw new Error('Thiếu YOUTUBE_CLIENT_ID hoặc YOUTUBE_CLIENT_SECRET trên Render.');
+  }
+  if (!refreshToken) {
+    throw new Error('Kênh chưa kết nối YouTube (thiếu youtubeRefreshToken).');
+  }
+  const params = new URLSearchParams({
+    client_id: YOUTUBE_CLIENT_ID,
+    client_secret: YOUTUBE_CLIENT_SECRET,
+    refresh_token: refreshToken,
+    grant_type: 'refresh_token',
+  });
+  const res = await axios.post('https://oauth2.googleapis.com/token', params.toString(), {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    timeout: 30000,
+  });
+  const accessToken = res.data && res.data.access_token;
+  if (!accessToken) throw new Error('Google không trả về access_token cho YouTube.');
+  return accessToken;
+}
+
+async function uploadYouTubeShorts({
+  filePath,
+  fileSize,
+  title,
+  description = '',
+  privacyStatus = 'private',
+  refreshToken = '',
+}) {
+  const accessToken = await refreshYouTubeAccessToken(refreshToken);
+  const safePrivacy = ['public', 'unlisted', 'private'].includes(String(privacyStatus || '').toLowerCase())
+    ? String(privacyStatus).toLowerCase()
+    : 'private';
+
+  let cleanTitle = String(title || 'Video HEAD Xe Máy Phú Tài Đức 3').trim();
+  if (!/#shorts/i.test(cleanTitle) && cleanTitle.length <= 92) {
+    cleanTitle = `${cleanTitle} #Shorts`;
+  }
+  if (cleanTitle.length > 100) cleanTitle = cleanTitle.slice(0, 97) + '...';
+
+  let cleanDesc = String(description || cleanTitle).trim();
+  if (!/#shorts/i.test(cleanDesc)) {
+    cleanDesc = `${cleanDesc}\n\n#Shorts #PhuTaiDuc #HondaHaTinh`;
+  }
+
+  // Step 1: Init resumable upload session
+  const initRes = await axios.post(
+    'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
+    {
+      snippet: {
+        title: cleanTitle,
+        description: cleanDesc,
+        categoryId: '2', // Autos & Vehicles
+        defaultLanguage: 'vi',
+      },
+      status: {
+        privacyStatus: safePrivacy,
+        selfDeclaredMadeForKids: false,
+      },
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': 'video/mp4',
+        'X-Upload-Content-Length': String(fileSize),
+      },
+      timeout: 30000,
+    }
+  );
+
+  const uploadUrl = initRes.headers && (initRes.headers.location || initRes.headers.Location);
+  if (!uploadUrl) {
+    throw new Error('YouTube không trả về upload URL (resumable session).');
+  }
+
+  // Step 2: Stream MP4 file bytes to upload URL
+  const uploadRes = await axios.put(uploadUrl, fs.createReadStream(filePath), {
+    headers: {
+      'Content-Type': 'video/mp4',
+      'Content-Length': String(fileSize),
+    },
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+    timeout: 180000,
+  });
+
+  const videoId = uploadRes.data && uploadRes.data.id;
+  if (!videoId) {
+    throw new Error('YouTube upload xong nhưng không nhận được videoId.');
+  }
+  return {
+    ok: true,
+    videoId,
+    privacyStatus: safePrivacy,
+    postUrl: `https://youtube.com/shorts/${videoId}`,
+    studioUrl: `https://studio.youtube.com/video/${videoId}/edit`,
+  };
+}
+
 async function sendTelegramNotification(text, botToken = TELEGRAM_BOT_TOKEN, chatId = TELEGRAM_CHAT_ID) {
   if (!botToken || !chatId) return { sent: false };
   await axios.post(`https://api.telegram.org/bot${botToken}/sendMessage`, { chat_id: chatId, text, disable_web_page_preview: true }, { timeout: 15000 });
@@ -444,7 +555,7 @@ async function publishApprovedVideo(job) {
     pinnedComment = '',
     tiktokCaption = '',
     scheduledPublishTime = null,
-    channels = { facebook: true, tiktok: true },
+    channels = { facebook: true, tiktok: true, youtube: false },
   } = job || {};
 
   const resolvedAccountId = String(account_id || accountId || 'ptd3_main').trim() || 'ptd3_main';
@@ -465,6 +576,7 @@ async function publishApprovedVideo(job) {
     drive: null,
     facebook: { attempted: Boolean(channels.facebook), ok: false },
     tiktok: { attempted: Boolean(channels.tiktok), ok: false },
+    youtube: { attempted: Boolean(channels.youtube), ok: false },
   };
 
   try {
@@ -513,6 +625,22 @@ async function publishApprovedVideo(job) {
       );
     }
 
+
+    if (channels.youtube) {
+      tasks.push(
+        uploadYouTubeShorts({
+          filePath: downloaded.filePath,
+          fileSize: downloaded.fileSize,
+          title: title || tiktokCaption || fbCaption,
+          description: fbCaption || tiktokCaption || title,
+          privacyStatus: chCfg.youtubePrivacyLevel,
+          refreshToken: chCfg.youtubeRefreshToken,
+        })
+          .then((ytRes) => { result.youtube = { attempted: true, ...ytRes }; })
+          .catch((ytErr) => { result.youtube = { attempted: true, ok: false, error: formatAxiosError(ytErr) }; })
+      );
+    }
+
     await Promise.all(tasks);
 
     const lines = [
@@ -541,6 +669,15 @@ async function publishApprovedVideo(job) {
       }
     }
 
+    if (result.youtube.attempted) {
+      if (result.youtube.ok) {
+        const ytPriv = result.youtube.privacyStatus === 'public' ? 'Công khai' : (result.youtube.privacyStatus === 'unlisted' ? 'Không công khai' : 'Riêng tư');
+        lines.push(`✅ YouTube Shorts (${ytPriv}): ${result.youtube.postUrl}`);
+      } else {
+        lines.push(`❌ YouTube Shorts lỗi: ${result.youtube.error}`);
+      }
+    }
+
     try { await sendTelegramNotification(lines.join('\n')); } catch (tgErr) { console.error('[Telegram]', formatAxiosError(tgErr)); }
     return result;
   } catch (driveErr) {
@@ -562,5 +699,7 @@ module.exports = {
   uploadTikTokInboxDraft,
   uploadTikTokDirectPost,
   sendTelegramNotification,
+  refreshYouTubeAccessToken,
+  uploadYouTubeShorts,
   publishApprovedVideo,
 };
