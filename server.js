@@ -90,12 +90,31 @@ async function forwardToOmniChat(req) {
   }
 }
 
-app.get('/', (req, res) => {
+const PUBLIC_PAGE_STYLE = `
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; background: #f8f9fb; color: #1f2937; line-height: 1.65; }
+  .wrap { max-width: 780px; margin: 0 auto; padding: 36px 20px 48px; }
+  .card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 28px 24px; box-shadow: 0 2px 10px rgba(0,0,0,0.03); }
+  .badge { display: inline-block; background: #fee2e2; color: #b91c1c; font-weight: 600; font-size: 13px; padding: 4px 10px; border-radius: 999px; margin-bottom: 12px; }
+  h1 { margin: 0 0 10px; font-size: 26px; color: #111827; }
+  h2 { margin: 22px 0 8px; font-size: 18px; color: #111827; }
+  p, li { font-size: 15px; color: #374151; }
+  ul { padding-left: 20px; }
+  .nav-links { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  .btn { display: inline-block; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px; border: 1px solid #d1d5db; color: #111827; background: #fff; }
+  .btn-primary { background: #dc2626; border-color: #dc2626; color: #ffffff; }
+  footer { margin-top: 24px; padding-top: 16px; border-top: 1px solid #e5e7eb; font-size: 14px; color: #6b7280; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+  footer a { color: #b91c1c; text-decoration: underline; margin-right: 14px; font-weight: 500; }
+  code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; font-size: 13px; }
+`;
+
+app.get('/health', (req, res) => {
   res.json({
     ok: true,
-    version: '1.2',
+    version: '1.3',
     service: 'PTD AutoFlow Backend',
     endpoints: [
+      'GET /',
+      'GET /health',
       'POST /api/publish-approved',
       'GET/POST /webhook/meta',
       'POST /api/test-ai-reply',
@@ -110,6 +129,49 @@ app.get('/', (req, res) => {
   });
 });
 
+app.get('/', (req, res) => {
+  res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PTD AutoFlow — HEAD Xe Máy Phú Tài Đức 3</title>
+  <style>${PUBLIC_PAGE_STYLE}</style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="card">
+      <div class="badge">PTD AutoFlow · Official App Homepage</div>
+      <h1>PTD AutoFlow</h1>
+      <p>PTD AutoFlow is a content management and authorized social media publishing application operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam).</p>
+      <p>It helps our dealership team organize approved short-form videos and publish them directly to authorized Facebook Page and TikTok accounts with explicit owner consent.</p>
+      <p><em>PTD AutoFlow là ứng dụng quản lý nội dung và hỗ trợ đăng tải video chính thức của HEAD Xe Máy Phú Tài Đức 3 lên các kênh Facebook Fanpage và TikTok đã được ủy quyền.</em></p>
+
+      <h2>Key Features</h2>
+      <ul>
+        <li>Content review and approval workflow before publishing.</li>
+        <li>Secure TikTok OAuth 2.0 connection using official APIs (<code>user.info.basic</code>, <code>video.upload</code>, <code>video.publish</code>).</li>
+        <li>Scheduled publishing only to channels authorized by the account owner.</li>
+      </ul>
+
+      <div class="nav-links">
+        <a class="btn btn-primary" href="/privacy">Privacy Policy (Chính sách bảo mật)</a>
+        <a class="btn" href="/terms">Terms of Service (Điều khoản dịch vụ)</a>
+      </div>
+
+      <footer>
+        <div>
+          <a href="/privacy">Privacy Policy</a>
+          <a href="/terms">Terms of Service</a>
+        </div>
+        <div>Contact: 0975 417 586 · HEAD Xe Máy Phú Tài Đức 3</div>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>`);
+});
+
 const TIKTOK_VERIFY_FILE_NAME = String(process.env.TIKTOK_VERIFY_FILE_NAME || '').trim().replace(/^\/+/, '');
 const TIKTOK_VERIFY_FILE_CONTENT = String(process.env.TIKTOK_VERIFY_FILE_CONTENT || '').trim();
 if (TIKTOK_VERIFY_FILE_NAME && TIKTOK_VERIFY_FILE_CONTENT) {
@@ -120,24 +182,93 @@ if (TIKTOK_VERIFY_FILE_NAME && TIKTOK_VERIFY_FILE_CONTENT) {
 
 app.get('/terms', (req, res) => {
   res.status(200).send(`<!DOCTYPE html>
-<html lang="vi"><head><meta charset="utf-8"><title>Điều khoản dịch vụ — PTD AutoFlow</title></head>
-<body style="font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;">
-  <h1>Điều khoản dịch vụ — PTD AutoFlow</h1>
-  <p>PTD AutoFlow là công cụ nội bộ hỗ trợ quản lý và đăng video cho HEAD Xe Máy Phú Tài Đức 3 (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh).</p>
-  <p>Ứng dụng chỉ được sử dụng bởi các tài khoản được ủy quyền trực tiếp từ chủ sở hữu.</p>
-  <p>Liên hệ: 0975.417.586</p>
-</body></html>`);
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terms of Service — PTD AutoFlow</title>
+  <style>${PUBLIC_PAGE_STYLE}</style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="card">
+      <div class="badge">Last updated: December 29, 2026</div>
+      <h1>Terms of Service — PTD AutoFlow</h1>
+      <p>These Terms of Service govern your use of <strong>PTD AutoFlow</strong>, operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam).</p>
+
+      <h2>1. Purpose and Authorized Use</h2>
+      <p>PTD AutoFlow is an internal content workflow and publishing tool designed exclusively for authorized administrators and staff of HEAD Xe Máy Phú Tài Đức 3 to review, schedule, and publish approved videos to connected social media accounts (including TikTok and Facebook Pages).</p>
+
+      <h2>2. User Content and Responsibilities</h2>
+      <p>Users remain fully responsible for the content they approve and publish through PTD AutoFlow and agree to comply with applicable laws as well as TikTok's Terms of Service and Community Guidelines.</p>
+
+      <h2>3. Third-Party Platform Integration</h2>
+      <p>PTD AutoFlow connects to TikTok using official OAuth 2.0 authorization. Users may revoke PTD AutoFlow's access at any time from their TikTok account security settings.</p>
+
+      <h2>4. Contact Information</h2>
+      <p>HEAD Xe Máy Phú Tài Đức 3<br>190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam<br>Hotline: 0975 417 586</p>
+
+      <footer>
+        <div>
+          <a href="/">Home</a>
+          <a href="/privacy">Privacy Policy</a>
+          <a href="/terms">Terms of Service</a>
+        </div>
+        <div>© 2026 HEAD Xe Máy Phú Tài Đức 3</div>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>`);
 });
 
 app.get('/privacy', (req, res) => {
   res.status(200).send(`<!DOCTYPE html>
-<html lang="vi"><head><meta charset="utf-8"><title>Chính sách bảo mật — PTD AutoFlow</title></head>
-<body style="font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;">
-  <h1>Chính sách bảo mật — PTD AutoFlow</h1>
-  <p>PTD AutoFlow chỉ sử dụng mã truy cập OAuth do người dùng cấp phép để đẩy video lên TikTok (<code>video.upload</code>, <code>video.publish</code>) và đọc thông tin hồ sơ cơ bản (<code>user.info.basic</code>).</p>
-  <p>Chúng tôi không bán, không chia sẻ dữ liệu người dùng cho bên thứ ba.</p>
-  <p>Liên hệ: 0975.417.586 — 190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh.</p>
-</body></html>`);
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — PTD AutoFlow</title>
+  <style>${PUBLIC_PAGE_STYLE}</style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="card">
+      <div class="badge">Last updated: December 29, 2026</div>
+      <h1>Privacy Policy — PTD AutoFlow</h1>
+      <p>This Privacy Policy explains how <strong>PTD AutoFlow</strong>, operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam), collects, uses, and protects information when connecting to TikTok.</p>
+
+      <h2>1. Data We Access</h2>
+      <p>When an account owner explicitly authorizes PTD AutoFlow via TikTok OAuth 2.0, we request only the minimum scopes needed to operate the publishing workflow:</p>
+      <ul>
+        <li><code>user.info.basic</code> — to display basic profile information confirming which TikTok account is connected.</li>
+        <li><code>video.upload</code> and <code>video.publish</code> — to upload and publish dealership-approved videos as requested by the account owner.</li>
+      </ul>
+
+      <h2>2. How We Use Information</h2>
+      <p>OAuth access and refresh tokens are used solely to maintain the authorized connection and publish approved videos requested by the account owner. We do not sell, rent, or share user data or tokens with any third party.</p>
+
+      <h2>3. Data Security &amp; Retention</h2>
+      <p>Authorized credentials are stored strictly for active dealership publishing workflows. Tokens are retained only while the channel remains connected and are removed when the account owner disconnects the channel or revokes access.</p>
+
+      <h2>4. Revoking Access &amp; Deletion Requests</h2>
+      <p>You can revoke PTD AutoFlow's access at any time in your TikTok app under <em>Settings and privacy → Security and permissions → Apps and services permissions</em>. To request removal of stored account data, please contact us using the details below.</p>
+
+      <h2>5. Contact Information</h2>
+      <p>HEAD Xe Máy Phú Tài Đức 3<br>190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam<br>Hotline: 0975 417 586</p>
+
+      <footer>
+        <div>
+          <a href="/">Home</a>
+          <a href="/privacy">Privacy Policy</a>
+          <a href="/terms">Terms of Service</a>
+        </div>
+        <div>© 2026 HEAD Xe Máy Phú Tài Đức 3</div>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>`);
 });
 
 app.get('/auth/tiktok', (req, res) => {
