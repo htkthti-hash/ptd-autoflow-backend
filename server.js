@@ -56,13 +56,17 @@ async function saveYouTubeTokensToSheet(accountId, refreshToken, channelTitle) {
     APPS_SCRIPT_URL,
     {
       action: 'saveChannel',
-      secret: PUBLISH_WEBHOOK_SECRET,
+      key: PUBLISH_WEBHOOK_SECRET,
       accountId,
       hasYouTube: true,
       youtubeRefreshToken: refreshToken,
       youtubeChannelTitle: channelTitle || '',
     },
-    { timeout: 30000 }
+    {
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      maxRedirects: 5,
+      timeout: 25000,
+    }
   );
   if (res.data && res.data.ok) {
     return { saved: true };
