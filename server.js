@@ -1,6 +1,7 @@
 /**
- * server_v1.2.js — Entry point cho backend PTD AutoFlow trên Render
- * Bản v1.2: Khi kết nối TikTok (/auth/tiktok?account_id=...), tự động lưu token thẳng về
+ * server_v1.4.js — Entry point cho backend PTD AutoFlow trên Render
+ * Bản v1.4: Hỗ trợ thêm YouTube Shorts OAuth (/auth/youtube) + trang chủ HTML công khai.
+ * Ghi chú cũ: Khi kết nối TikTok (/auth/tiktok?account_id=...), tự động lưu token thẳng về
  * tab Danh_Sach_Kenh trên Google Sheet thông qua Apps Script Web App.
  */
 
@@ -37,6 +38,38 @@ const TIKTOK_REDIRECT_URI = String(
 const TIKTOK_SCOPES = String(process.env.TIKTOK_SCOPES || 'user.info.basic,video.upload,video.publish').trim();
 
 const pendingTikTokStates = new Map();
+
+const YOUTUBE_CLIENT_ID = String(process.env.YOUTUBE_CLIENT_ID || '').trim();
+const YOUTUBE_CLIENT_SECRET = String(process.env.YOUTUBE_CLIENT_SECRET || '').trim();
+const YOUTUBE_REDIRECT_URI = String(
+  process.env.YOUTUBE_REDIRECT_URI ||
+    'https://ptd-autoflow-backend.onrender.com/auth/youtube/callback'
+).trim();
+const YOUTUBE_SCOPES = 'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly';
+const pendingYouTubeStates = new Map();
+
+async function saveYouTubeTokensToSheet(accountId, refreshToken, channelTitle) {
+  if (!APPS_SCRIPT_URL || !PUBLISH_WEBHOOK_SECRET) {
+    return { saved: false, reason: 'Thiếu APPS_SCRIPT_URL hoặc PUBLISH_WEBHOOK_SECRET trên Render.' };
+  }
+  const res = await axios.post(
+    APPS_SCRIPT_URL,
+    {
+      action: 'saveChannel',
+      secret: PUBLISH_WEBHOOK_SECRET,
+      accountId,
+      hasYouTube: true,
+      youtubeRefreshToken: refreshToken,
+      youtubeChannelTitle: channelTitle || '',
+    },
+    { timeout: 30000 }
+  );
+  if (res.data && res.data.ok) {
+    return { saved: true };
+  }
+  return { saved: false, reason: (res.data && res.data.error) || 'Apps Script không xác nhận lưu.' };
+}
+
 
 function escapeHtml(str) {
   return String(str || '')
@@ -110,7 +143,7 @@ const PUBLIC_PAGE_STYLE = `
 app.get('/health', (req, res) => {
   res.json({
     ok: true,
-    version: '1.3',
+    version: '1.4',
     service: 'PTD AutoFlow Backend',
     endpoints: [
       'GET /',
@@ -120,10 +153,13 @@ app.get('/health', (req, res) => {
       'POST /api/test-ai-reply',
       'GET /auth/tiktok?account_id=<id>',
       'GET /auth/tiktok/callback',
+      'GET /auth/youtube?account_id=<id>',
+      'GET /auth/youtube/callback',
       'GET /terms',
       'GET /privacy',
     ],
     tiktokOAuthReady: Boolean(TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET),
+    youtubeOAuthReady: Boolean(YOUTUBE_CLIENT_ID && YOUTUBE_CLIENT_SECRET),
     autoSaveChannelsReady: Boolean(APPS_SCRIPT_URL && PUBLISH_WEBHOOK_SECRET),
     omniChatForward: OMNICHAT_FORWARD_URL && OMNICHAT_FORWARD_URL.toLowerCase() !== 'off',
   });
@@ -243,6 +279,7 @@ app.get('/privacy', (req, res) => {
       <ul>
         <li><code>user.info.basic</code> — to display basic profile information confirming which TikTok account is connected.</li>
         <li><code>video.upload</code> and <code>video.publish</code> — to upload and publish dealership-approved videos as requested by the account owner.</li>
+        <li>YouTube API Services (<code>youtube.upload</code>, <code>youtube.readonly</code>) — to upload approved vertical videos as YouTube Shorts to the authorized channel.</li>
       </ul>
 
       <h2>2. How We Use Information</h2>
@@ -384,6 +421,86 @@ app.post('/api/publish-approved', async (req, res) => {
     return res.json(result);
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message || String(err) });
+  }
+});
+
+
+app.get('/auth/youtube', (req, res) => {
+  if (!YOUTUBE_CLIENT_ID || !YOUTUBE_CLIENT_SECRET) {
+    return res.status(500).send('<h3>Thiếu YOUTUBE_CLIENT_ID hoặc YOUTUBE_CLIENT_SECRET trên Render.</h3>');
+  }
+  const accountId = sanitizeAccountId(req.query.account_id || req.query.accountId || 'ptd3_main');
+  const state = crypto.randomBytes(16).toString('hex');
+  pendingYouTubeStates.set(state, { accountId, createdAt: Date.now() });
+  // Dọn state cũ > 15 phút
+  for (const [k, v] of pendingYouTubeStates.entries()) {
+    if (Date.now() - v.createdAt > 15 * 60 * 1000) pendingYouTubeStates.delete(k);
+  }
+  const params = new URLSearchParams({
+    client_id: YOUTUBE_CLIENT_ID,
+    redirect_uri: YOUTUBE_REDIRECT_URI,
+    response_type: 'code',
+    scope: YOUTUBE_SCOPES,
+    access_type: 'offline',
+    prompt: 'consent',
+    include_granted_scopes: 'true',
+    state,
+  });
+  return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+});
+
+app.get('/auth/youtube/callback', async (req, res) => {
+  const { code, state, error, error_description } = req.query;
+  if (error) {
+    return res.status(400).send(`<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>❌ Không kết nối được YouTube</h2><p>${escapeHtml(error_description || error)}</p></div>`);
+  }
+  const st = state ? pendingYouTubeStates.get(String(state)) : null;
+  if (!st || !code) {
+    return res.status(400).send('<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>⚠️ Phiên kết nối hết hạn</h2><p>Vui lòng quay lại app PTD AutoFlow và bấm <b>Kết nối YouTube</b> lại.</p></div>');
+  }
+  pendingYouTubeStates.delete(String(state));
+  const accountId = st.accountId;
+
+  try {
+    const tokenParams = new URLSearchParams({
+      code: String(code),
+      client_id: YOUTUBE_CLIENT_ID,
+      client_secret: YOUTUBE_CLIENT_SECRET,
+      redirect_uri: YOUTUBE_REDIRECT_URI,
+      grant_type: 'authorization_code',
+    });
+    const tokenRes = await axios.post('https://oauth2.googleapis.com/token', tokenParams.toString(), {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 30000,
+    });
+    const accessToken = tokenRes.data && tokenRes.data.access_token;
+    const refreshToken = tokenRes.data && tokenRes.data.refresh_token;
+    if (!refreshToken) {
+      return res.status(400).send(`<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>⚠️ Google chưa trả về Refresh Token</h2><p>Bạn hãy vào <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a> thu hồi quyền của <b>PTD AutoFlow</b> rồi bấm kết nối lại từ app để Google cấp lại Refresh Token.</p></div>`);
+    }
+
+    let channelTitle = '';
+    try {
+      const chRes = await axios.get('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        timeout: 15000,
+      });
+      const item = chRes.data && chRes.data.items && chRes.data.items[0];
+      channelTitle = (item && item.snippet && item.snippet.title) || '';
+    } catch (_) {}
+
+    const saveStatus = await saveYouTubeTokensToSheet(accountId, refreshToken, channelTitle);
+    const titleHtml = saveStatus.saved
+      ? '<h2>✅ Đã kết nối & tự động lưu kênh YouTube!</h2>'
+      : '<h2>⚠️ Đã kết nối YouTube nhưng chưa tự lưu vào Sheet</h2>';
+    const noteHtml = saveStatus.saved
+      ? `<p>Kênh YouTube: <b>${escapeHtml(channelTitle || '(Kênh chính)')}</b><br>Đã gắn vào mã kênh: <code>${escapeHtml(accountId)}</code></p><p>Bạn có thể đóng cửa sổ này và quay lại app <b>PTD AutoFlow</b> bấm làm mới (🔄).</p>`
+      : `<p>Lý do: ${escapeHtml(saveStatus.reason)}</p>`;
+
+    return res.status(200).send(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kết nối YouTube — PTD AutoFlow</title></head><body style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:20px;line-height:1.6;">${titleHtml}${noteHtml}</body></html>`);
+  } catch (err) {
+    const msg = (err.response && err.response.data && JSON.stringify(err.response.data)) || err.message;
+    return res.status(500).send(`<div style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:20px;"><h2>❌ Lỗi khi đổi mã YouTube OAuth</h2><pre style="white-space:pre-wrap;background:#f3f4f6;padding:12px;border-radius:8px;">${escapeHtml(msg)}</pre></div>`);
   }
 });
 
