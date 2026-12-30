@@ -1,8 +1,6 @@
 /**
- * server_v1.4.js — Entry point cho backend PTD AutoFlow trên Render
- * Bản v1.4: Hỗ trợ thêm YouTube Shorts OAuth (/auth/youtube) + trang chủ HTML công khai.
- * Ghi chú cũ: Khi kết nối TikTok (/auth/tiktok?account_id=...), tự động lưu token thẳng về
- * tab Danh_Sach_Kenh trên Google Sheet thông qua Apps Script Web App.
+ * server_v1.4.2.js — Entry point cho backend PTD AutoFlow trên Render
+ * Bản v1.4.2: Báo trạng thái Buffer TikTok API (bufferTikTokReady) tại /health và log khởi động.
  */
 
 const crypto = require('crypto');
@@ -28,6 +26,9 @@ const OMNICHAT_FORWARD_URL = String(
   process.env.OMNICHAT_FORWARD_URL ||
     'https://omnichat-backend-himf.onrender.com/webhook/facebook'
 ).trim();
+
+const BUFFER_API_KEY = String(process.env.BUFFER_API_KEY || '').trim();
+const BUFFER_TIKTOK_CHANNEL_ID = String(process.env.BUFFER_TIKTOK_CHANNEL_ID || '').trim();
 
 const TIKTOK_CLIENT_KEY = String(process.env.TIKTOK_CLIENT_KEY || '').trim();
 const TIKTOK_CLIENT_SECRET = String(process.env.TIKTOK_CLIENT_SECRET || '').trim();
@@ -73,7 +74,6 @@ async function saveYouTubeTokensToSheet(accountId, refreshToken, channelTitle) {
   }
   return { saved: false, reason: (res.data && res.data.error) || 'Apps Script không xác nhận lưu.' };
 }
-
 
 function escapeHtml(str) {
   return String(str || '')
@@ -147,7 +147,7 @@ const PUBLIC_PAGE_STYLE = `
 app.get('/health', (req, res) => {
   res.json({
     ok: true,
-    version: '1.4',
+    version: '1.4.2',
     service: 'PTD AutoFlow Backend',
     endpoints: [
       'GET /',
@@ -162,6 +162,7 @@ app.get('/health', (req, res) => {
       'GET /terms',
       'GET /privacy',
     ],
+    bufferTikTokReady: Boolean(BUFFER_API_KEY && BUFFER_TIKTOK_CHANNEL_ID),
     tiktokOAuthReady: Boolean(TIKTOK_CLIENT_KEY && TIKTOK_CLIENT_SECRET),
     youtubeOAuthReady: Boolean(YOUTUBE_CLIENT_ID && YOUTUBE_CLIENT_SECRET),
     autoSaveChannelsReady: Boolean(APPS_SCRIPT_URL && PUBLISH_WEBHOOK_SECRET),
@@ -184,13 +185,13 @@ app.get('/', (req, res) => {
       <div class="badge">PTD AutoFlow · Official App Homepage</div>
       <h1>PTD AutoFlow</h1>
       <p>PTD AutoFlow is a content management and authorized social media publishing application operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam).</p>
-      <p>It helps our dealership team organize approved short-form videos and publish them directly to authorized Facebook Page and TikTok accounts with explicit owner consent.</p>
-      <p><em>PTD AutoFlow là ứng dụng quản lý nội dung và hỗ trợ đăng tải video chính thức của HEAD Xe Máy Phú Tài Đức 3 lên các kênh Facebook Fanpage và TikTok đã được ủy quyền.</em></p>
+      <p>It helps our dealership team organize approved short-form videos and publish them directly to authorized Facebook Page, YouTube Shorts, and TikTok accounts with explicit owner consent.</p>
+      <p><em>PTD AutoFlow là ứng dụng quản lý nội dung và hỗ trợ đăng tải video chính thức của HEAD Xe Máy Phú Tài Đức 3 lên các kênh Facebook Fanpage, YouTube Shorts và TikTok đã được ủy quyền.</em></p>
 
       <h2>Key Features</h2>
       <ul>
         <li>Content review and approval workflow before publishing.</li>
-        <li>Secure TikTok OAuth 2.0 connection using official APIs (<code>user.info.basic</code>, <code>video.upload</code>, <code>video.publish</code>).</li>
+        <li>Multi-channel publishing via Facebook Reels, YouTube Shorts, and Buffer TikTok integration.</li>
         <li>Scheduled publishing only to channels authorized by the account owner.</li>
       </ul>
 
@@ -232,28 +233,15 @@ app.get('/terms', (req, res) => {
 <body>
   <main class="wrap">
     <div class="card">
-      <div class="badge">Last updated: December 29, 2026</div>
+      <div class="badge">Last updated: December 30, 2026</div>
       <h1>Terms of Service — PTD AutoFlow</h1>
       <p>These Terms of Service govern your use of <strong>PTD AutoFlow</strong>, operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam).</p>
-
       <h2>1. Purpose and Authorized Use</h2>
-      <p>PTD AutoFlow is an internal content workflow and publishing tool designed exclusively for authorized administrators and staff of HEAD Xe Máy Phú Tài Đức 3 to review, schedule, and publish approved videos to connected social media accounts (including TikTok and Facebook Pages).</p>
-
-      <h2>2. User Content and Responsibilities</h2>
-      <p>Users remain fully responsible for the content they approve and publish through PTD AutoFlow and agree to comply with applicable laws as well as TikTok's Terms of Service and Community Guidelines.</p>
-
-      <h2>3. Third-Party Platform Integration</h2>
-      <p>PTD AutoFlow connects to TikTok using official OAuth 2.0 authorization. Users may revoke PTD AutoFlow's access at any time from their TikTok account security settings.</p>
-
-      <h2>4. Contact Information</h2>
+      <p>PTD AutoFlow is a content workflow and publishing tool designed for authorized administrators and staff of HEAD Xe Máy Phú Tài Đức 3 to review, schedule, and publish approved videos to connected social media accounts (including TikTok, YouTube Shorts, and Facebook Pages).</p>
+      <h2>2. Contact Information</h2>
       <p>HEAD Xe Máy Phú Tài Đức 3<br>190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam<br>Hotline: 0975 417 586</p>
-
       <footer>
-        <div>
-          <a href="/">Home</a>
-          <a href="/privacy">Privacy Policy</a>
-          <a href="/terms">Terms of Service</a>
-        </div>
+        <div><a href="/">Home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></div>
         <div>© 2026 HEAD Xe Máy Phú Tài Đức 3</div>
       </footer>
     </div>
@@ -274,36 +262,15 @@ app.get('/privacy', (req, res) => {
 <body>
   <main class="wrap">
     <div class="card">
-      <div class="badge">Last updated: December 29, 2026</div>
+      <div class="badge">Last updated: December 30, 2026</div>
       <h1>Privacy Policy — PTD AutoFlow</h1>
-      <p>This Privacy Policy explains how <strong>PTD AutoFlow</strong>, operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong> (190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam), collects, uses, and protects information when connecting to TikTok.</p>
-
+      <p>This Privacy Policy explains how <strong>PTD AutoFlow</strong>, operated by <strong>HEAD Xe Máy Phú Tài Đức 3</strong>, collects, uses, and protects information when connecting to social media publishing services.</p>
       <h2>1. Data We Access</h2>
-      <p>When an account owner explicitly authorizes PTD AutoFlow via TikTok OAuth 2.0, we request only the minimum scopes needed to operate the publishing workflow:</p>
-      <ul>
-        <li><code>user.info.basic</code> — to display basic profile information confirming which TikTok account is connected.</li>
-        <li><code>video.upload</code> and <code>video.publish</code> — to upload and publish dealership-approved videos as requested by the account owner.</li>
-        <li>YouTube API Services (<code>youtube.upload</code>, <code>youtube.readonly</code>) — to upload approved vertical videos as YouTube Shorts to the authorized channel.</li>
-      </ul>
-
-      <h2>2. How We Use Information</h2>
-      <p>OAuth access and refresh tokens are used solely to maintain the authorized connection and publish approved videos requested by the account owner. We do not sell, rent, or share user data or tokens with any third party.</p>
-
-      <h2>3. Data Security &amp; Retention</h2>
-      <p>Authorized credentials are stored strictly for active dealership publishing workflows. Tokens are retained only while the channel remains connected and are removed when the account owner disconnects the channel or revokes access.</p>
-
-      <h2>4. Revoking Access &amp; Deletion Requests</h2>
-      <p>You can revoke PTD AutoFlow's access at any time in your TikTok app under <em>Settings and privacy → Security and permissions → Apps and services permissions</em>. To request removal of stored account data, please contact us using the details below.</p>
-
-      <h2>5. Contact Information</h2>
+      <p>Authorized credentials are used solely to maintain connected channels and publish approved videos requested by the account owner. We do not sell, rent, or share user data or tokens with any third party.</p>
+      <h2>2. Contact Information</h2>
       <p>HEAD Xe Máy Phú Tài Đức 3<br>190 Lý Tự Trọng, Thạch Hà, Hà Tĩnh, Vietnam<br>Hotline: 0975 417 586</p>
-
       <footer>
-        <div>
-          <a href="/">Home</a>
-          <a href="/privacy">Privacy Policy</a>
-          <a href="/terms">Terms of Service</a>
-        </div>
+        <div><a href="/">Home</a><a href="/privacy">Privacy Policy</a><a href="/terms">Terms of Service</a></div>
         <div>© 2026 HEAD Xe Máy Phú Tài Đức 3</div>
       </footer>
     </div>
@@ -314,15 +281,12 @@ app.get('/privacy', (req, res) => {
 
 app.get('/auth/tiktok', (req, res) => {
   if (!TIKTOK_CLIENT_KEY || !TIKTOK_CLIENT_SECRET) {
-    return res.status(500).send(
-      '<h3>Thiếu cấu hình trên Render</h3><p>Hãy thêm <code>TIKTOK_CLIENT_KEY</code> và <code>TIKTOK_CLIENT_SECRET</code> vào mục Environment trên Render rồi thử lại.</p>'
-    );
+    return res.status(500).send('<h3>Thiếu cấu hình trên Render</h3><p>Hãy thêm <code>TIKTOK_CLIENT_KEY</code> và <code>TIKTOK_CLIENT_SECRET</code> vào mục Environment trên Render rồi thử lại.</p>');
   }
   const now = Date.now();
   for (const [key, exp] of pendingTikTokStates.entries()) {
     if (exp < now) pendingTikTokStates.delete(key);
   }
-
   const accountId = sanitizeAccountId(req.query.account_id || req.query.accountId || 'ptd3_main');
   const state = `${accountId}__${crypto.randomBytes(12).toString('hex')}`;
   pendingTikTokStates.set(state, now + 15 * 60 * 1000);
@@ -334,21 +298,14 @@ app.get('/auth/tiktok', (req, res) => {
     '&response_type=code' +
     `&redirect_uri=${encodeURIComponent(TIKTOK_REDIRECT_URI)}` +
     `&state=${encodeURIComponent(state)}`;
-
   return res.redirect(authUrl);
 });
 
 app.get('/auth/tiktok/callback', async (req, res) => {
   const { code, state, error, error_description: errorDesc } = req.query;
-  if (error) {
-    return res.status(400).send(`<h3>TikTok từ chối cấp quyền</h3><p><b>${escapeHtml(error)}</b>: ${escapeHtml(errorDesc || '')}</p>`);
-  }
-  if (!code) {
-    return res.status(400).send('<h3>Thiếu mã code từ TikTok.</h3>');
-  }
-  if (!state || !pendingTikTokStates.has(String(state))) {
-    return res.status(400).send('<h3>Phiên xác thực không hợp lệ hoặc đã hết hạn.</h3><p>Hãy mở lại từ nút <b>Kết nối TikTok</b> trong app.</p>');
-  }
+  if (error) return res.status(400).send(`<h3>TikTok từ chối cấp quyền</h3><p><b>${escapeHtml(error)}</b>: ${escapeHtml(errorDesc || '')}</p>`);
+  if (!code) return res.status(400).send('<h3>Thiếu mã code từ TikTok.</h3>');
+  if (!state || !pendingTikTokStates.has(String(state))) return res.status(400).send('<h3>Phiên xác thực không hợp lệ hoặc đã hết hạn.</h3>');
   pendingTikTokStates.delete(String(state));
   const stateAccountId = sanitizeAccountId(String(state).includes('__') ? String(state).split('__')[0] : 'ptd3_main');
 
@@ -365,52 +322,18 @@ app.get('/auth/tiktok/callback', async (req, res) => {
       timeout: 30000,
     });
     const data = tokenRes.data || {};
-    if (!data.access_token) {
-      return res.status(502).send(`<h3>Không nhận được access_token từ TikTok</h3><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>`);
-    }
+    if (!data.access_token) return res.status(502).send(`<h3>Không nhận được access_token từ TikTok</h3><pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>`);
 
-    // v1.2: Tự động lưu token TikTok thẳng về đúng dòng kênh trong Google Sheet Danh_Sach_Kenh
     let saveResult = { saved: false, reason: '' };
-    try {
-      saveResult = await saveTikTokTokensToSheet(stateAccountId, data.access_token, data.refresh_token || '');
-    } catch (sErr) {
-      saveResult = { saved: false, reason: sErr.message };
-    }
-
-    const safeAccount = escapeHtml(stateAccountId);
-    const scope = escapeHtml(data.scope || '');
-    const expiresInHours = Math.round((Number(data.expires_in || 86400) / 3600) * 10) / 10;
+    try { saveResult = await saveTikTokTokensToSheet(stateAccountId, data.access_token, data.refresh_token || ''); }
+    catch (sErr) { saveResult = { saved: false, reason: sErr.message }; }
 
     if (saveResult.saved) {
-      return res.status(200).send(`<!DOCTYPE html>
-<html lang="vi">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kết nối TikTok thành công</title>
-<style>body{font-family:sans-serif;max-width:520px;margin:40px auto;padding:0 18px;text-align:center;line-height:1.55;color:#111;}.ok{background:#e6f6ee;border:1px solid #86efac;color:#065f46;border-radius:14px;padding:18px;margin-top:20px;}</style></head>
-<body>
-  <div class="ok">
-    <h2 style="margin:0 0 8px;">✅ Đã kết nối TikTok thành công!</h2>
-    <p style="margin:0;">Đã tự động lưu mã kết nối vào kênh <b>${safeAccount}</b>.<br/>Quyền: <code>${scope}</code> · Hết hạn access token sau ~${expiresInHours} giờ (hệ thống sẽ tự gia hạn).</p>
-  </div>
-  <p style="margin-top:20px;color:#555;">Bạn có thể đóng tab này và quay lại app <b>PTD AutoFlow</b> bấm nút 🔄 làm mới.</p>
-</body></html>`);
+      return res.status(200).send(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Kết nối TikTok thành công</title></head><body style="font-family:sans-serif;max-width:520px;margin:40px auto;text-align:center;"><h2>✅ Đã kết nối TikTok thành công!</h2><p>Kênh: <b>${escapeHtml(stateAccountId)}</b></p></body></html>`);
     }
-
-    // Fallback nếu chưa lưu tự động được
-    const accessToken = escapeHtml(data.access_token);
-    const refreshToken = escapeHtml(data.refresh_token || '');
-    return res.status(200).send(`<!DOCTYPE html>
-<html lang="vi">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cần lưu thủ công</title>
-<style>body{font-family:sans-serif;max-width:720px;margin:32px auto;padding:0 16px;line-height:1.5;}textarea{width:100%;height:74px;font-family:monospace;font-size:12px;padding:8px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px;}</style></head>
-<body>
-  <h2>Đã lấy được token TikTok cho kênh <code>${safeAccount}</code></h2>
-  <p style="color:#b45309;">Chưa tự lưu vào Google Sheet được (${escapeHtml(saveResult.reason)}). Bạn có thể copy dán thủ công vào tab <b>Danh_Sach_Kenh</b> (KHÔNG chụp màn hình gửi lên chat).</p>
-  <p><b>TT_Access_Token:</b></p><textarea readonly>${accessToken}</textarea>
-  <p><b>TT_Refresh_Token:</b></p><textarea readonly>${refreshToken}</textarea>
-</body></html>`);
+    return res.status(200).send(`<h3>Đã lấy token nhưng chưa tự lưu (${escapeHtml(saveResult.reason)})</h3>`);
   } catch (err) {
     const detail = err?.response?.data ? JSON.stringify(err.response.data, null, 2) : err.message;
-    console.error('[TIKTOK OAUTH] Lỗi đổi token:', detail);
     return res.status(500).send(`<h3>Lỗi khi đổi mã TikTok lấy token</h3><pre>${escapeHtml(detail)}</pre>`);
   }
 });
@@ -428,7 +351,6 @@ app.post('/api/publish-approved', async (req, res) => {
   }
 });
 
-
 app.get('/auth/youtube', (req, res) => {
   if (!YOUTUBE_CLIENT_ID || !YOUTUBE_CLIENT_SECRET) {
     return res.status(500).send('<h3>Thiếu YOUTUBE_CLIENT_ID hoặc YOUTUBE_CLIENT_SECRET trên Render.</h3>');
@@ -436,7 +358,6 @@ app.get('/auth/youtube', (req, res) => {
   const accountId = sanitizeAccountId(req.query.account_id || req.query.accountId || 'ptd3_main');
   const state = crypto.randomBytes(16).toString('hex');
   pendingYouTubeStates.set(state, { accountId, createdAt: Date.now() });
-  // Dọn state cũ > 15 phút
   for (const [k, v] of pendingYouTubeStates.entries()) {
     if (Date.now() - v.createdAt > 15 * 60 * 1000) pendingYouTubeStates.delete(k);
   }
@@ -455,15 +376,10 @@ app.get('/auth/youtube', (req, res) => {
 
 app.get('/auth/youtube/callback', async (req, res) => {
   const { code, state, error, error_description } = req.query;
-  if (error) {
-    return res.status(400).send(`<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>❌ Không kết nối được YouTube</h2><p>${escapeHtml(error_description || error)}</p></div>`);
-  }
+  if (error) return res.status(400).send(`<p>${escapeHtml(error_description || error)}</p>`);
   const st = state ? pendingYouTubeStates.get(String(state)) : null;
-  if (!st || !code) {
-    return res.status(400).send('<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>⚠️ Phiên kết nối hết hạn</h2><p>Vui lòng quay lại app PTD AutoFlow và bấm <b>Kết nối YouTube</b> lại.</p></div>');
-  }
+  if (!st || !code) return res.status(400).send('<h2>⚠️ Phiên kết nối hết hạn</h2>');
   pendingYouTubeStates.delete(String(state));
-  const accountId = st.accountId;
 
   try {
     const tokenParams = new URLSearchParams({
@@ -479,9 +395,7 @@ app.get('/auth/youtube/callback', async (req, res) => {
     });
     const accessToken = tokenRes.data && tokenRes.data.access_token;
     const refreshToken = tokenRes.data && tokenRes.data.refresh_token;
-    if (!refreshToken) {
-      return res.status(400).send(`<div style="font-family:sans-serif;max-width:600px;margin:40px auto;padding:20px;"><h2>⚠️ Google chưa trả về Refresh Token</h2><p>Bạn hãy vào <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a> thu hồi quyền của <b>PTD AutoFlow</b> rồi bấm kết nối lại từ app để Google cấp lại Refresh Token.</p></div>`);
-    }
+    if (!refreshToken) return res.status(400).send('<h2>⚠️ Google chưa trả về Refresh Token</h2>');
 
     let channelTitle = '';
     try {
@@ -493,18 +407,17 @@ app.get('/auth/youtube/callback', async (req, res) => {
       channelTitle = (item && item.snippet && item.snippet.title) || '';
     } catch (_) {}
 
-    const saveStatus = await saveYouTubeTokensToSheet(accountId, refreshToken, channelTitle);
+    const saveStatus = await saveYouTubeTokensToSheet(st.accountId, refreshToken, channelTitle);
     const titleHtml = saveStatus.saved
       ? '<h2>✅ Đã kết nối & tự động lưu kênh YouTube!</h2>'
       : '<h2>⚠️ Đã kết nối YouTube nhưng chưa tự lưu vào Sheet</h2>';
     const noteHtml = saveStatus.saved
-      ? `<p>Kênh YouTube: <b>${escapeHtml(channelTitle || '(Kênh chính)')}</b><br>Đã gắn vào mã kênh: <code>${escapeHtml(accountId)}</code></p><p>Bạn có thể đóng cửa sổ này và quay lại app <b>PTD AutoFlow</b> bấm làm mới (🔄).</p>`
+      ? `<p>Kênh YouTube: <b>${escapeHtml(channelTitle || '(Kênh chính)')}</b></p>`
       : `<p>Lý do: ${escapeHtml(saveStatus.reason)}</p>`;
-
-    return res.status(200).send(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Kết nối YouTube — PTD AutoFlow</title></head><body style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:20px;line-height:1.6;">${titleHtml}${noteHtml}</body></html>`);
+    return res.status(200).send(`<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Kết nối YouTube</title></head><body style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:20px;">${titleHtml}${noteHtml}</body></html>`);
   } catch (err) {
     const msg = (err.response && err.response.data && JSON.stringify(err.response.data)) || err.message;
-    return res.status(500).send(`<div style="font-family:sans-serif;max-width:620px;margin:40px auto;padding:20px;"><h2>❌ Lỗi khi đổi mã YouTube OAuth</h2><pre style="white-space:pre-wrap;background:#f3f4f6;padding:12px;border-radius:8px;">${escapeHtml(msg)}</pre></div>`);
+    return res.status(500).send(`<pre>${escapeHtml(msg)}</pre>`);
   }
 });
 
@@ -541,5 +454,5 @@ app.post('/api/test-ai-reply', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`PTD AutoFlow Backend v1.2 đang chạy tại cổng ${PORT}`);
+  console.log(`PTD AutoFlow Backend v1.4.2 đang chạy tại cổng ${PORT} | BufferTikTok=${Boolean(BUFFER_API_KEY && BUFFER_TIKTOK_CHANNEL_ID)}`);
 });

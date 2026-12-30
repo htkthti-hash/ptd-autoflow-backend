@@ -1,9 +1,10 @@
 /**
- * publishService_v1.2.js
- * Tự động tải video .mp4 từ Google Drive, đăng Facebook Reels (Meta Graph API v27.0),
- * đẩy video nháp/đăng thẳng TikTok (Content Posting API v2 - FILE_UPLOAD),
- * hỗ trợ đa kênh tự phục vụ (đọc credential trực tiếp từ payload Apps Script / tab Danh_Sach_Kenh,
- * không cần sửa biến môi trường Render mỗi lần thêm kênh mới).
+ * publishService_v1.4.js
+ * Tự động tải video .mp4 từ Google Drive, đăng:
+ *   - Facebook Reels (Meta Graph API v27.0)
+ *   - YouTube Shorts (YouTube Data API v3 - resumable upload)
+ *   - TikTok via Buffer GraphQL API (khi có BUFFER_API_KEY & BUFFER_TIKTOK_CHANNEL_ID trên Render)
+ *     → Tự động fallback sang TikTok API trực tiếp nếu chưa cấu hình Buffer.
  */
 
 const fs = require('fs');
@@ -14,12 +15,19 @@ const axios = require('axios');
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
 const FB_PAGE_ID = process.env.FB_PAGE_ID || '';
 const FB_PAGE_ACCESS_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN || '';
+
 const TIKTOK_CLIENT_KEY = process.env.TIKTOK_CLIENT_KEY || '';
 const TIKTOK_CLIENT_SECRET = process.env.TIKTOK_CLIENT_SECRET || '';
 let cachedTikTokAccessToken = process.env.TIKTOK_ACCESS_TOKEN || '';
 let cachedTikTokRefreshToken = process.env.TIKTOK_REFRESH_TOKEN || '';
 const TIKTOK_PUBLISH_MODE = String(process.env.TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase();
 const TIKTOK_PRIVACY_LEVEL = String(process.env.TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase();
+
+// Buffer GraphQL API (TikTok publishing without custom domain / TikTok Production review)
+const BUFFER_API_KEY = String(process.env.BUFFER_API_KEY || '').trim();
+const BUFFER_TIKTOK_CHANNEL_ID = String(process.env.BUFFER_TIKTOK_CHANNEL_ID || '').trim();
+let cachedBufferOrgId = String(process.env.BUFFER_ORGANIZATION_ID || '').trim();
+
 const YOUTUBE_CLIENT_ID = String(process.env.YOUTUBE_CLIENT_ID || '').trim();
 const YOUTUBE_CLIENT_SECRET = String(process.env.YOUTUBE_CLIENT_SECRET || '').trim();
 const YOUTUBE_DEFAULT_PRIVACY = String(process.env.YOUTUBE_PRIVACY_LEVEL || 'private').trim().toLowerCase();
@@ -38,12 +46,6 @@ try {
 }
 const tiktokTokenCacheByAccount = new Map();
 
-/**
- * Ưu tiên cấu hình kênh theo thứ tự:
- *   1) inlineConfig gửi kèm từ Apps Script (tab Danh_Sach_Kenh)
- *   2) CHANNELS_CONFIG_JSON trên Render
- *   3) Biến môi trường mặc định (chỉ áp dụng cho kênh chính ptd3_main)
- */
 function resolveChannelConfig(accountId = 'ptd3_main', inlineConfig = null) {
   const key = String(accountId || 'ptd3_main').trim() || 'ptd3_main';
   const envCfg = (parsedChannelsConfig && parsedChannelsConfig[key]) || {};
@@ -76,12 +78,27 @@ function resolveChannelConfig(accountId = 'ptd3_main', inlineConfig = null) {
     tiktokRefreshToken: ttRefresh,
     tiktokPublishMode: String(inline.tiktokPublishMode || envCfg.tiktokPublishMode || TIKTOK_PUBLISH_MODE || 'inbox').trim().toLowerCase(),
     tiktokPrivacyLevel: String(inline.tiktokPrivacyLevel || envCfg.tiktokPrivacyLevel || TIKTOK_PRIVACY_LEVEL || 'SELF_ONLY').trim().toUpperCase(),
+    bufferTikTokChannelId: String(inline.bufferTikTokChannelId || envCfg.bufferTikTokChannelId || (isMain ? BUFFER_TIKTOK_CHANNEL_ID : '')).trim(),
     youtubeRefreshToken: String(inline.youtubeRefreshToken || envCfg.youtubeRefreshToken || '').trim(),
     youtubePrivacyLevel: ['public', 'unlisted', 'private'].includes(String(inline.youtubePrivacyLevel || '').trim().toLowerCase())
       ? String(inline.youtubePrivacyLevel).trim().toLowerCase()
       : (['public', 'unlisted', 'private'].includes(YOUTUBE_DEFAULT_PRIVACY) ? YOUTUBE_DEFAULT_PRIVACY : 'private'),
     youtubeChannelTitle: String(inline.youtubeChannelTitle || '').trim(),
   };
+}
+
+function limitHashtags(text, maxTags = 5) {
+  const raw = String(text || '').trim();
+  if (!raw) return '';
+  let count = 0;
+  return raw
+    .replace(/#[^\s#]+/g, (tag) => {
+      count += 1;
+      return count <= maxTags ? tag : '';
+    })
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 async function refreshTikTokAccessTokenForAccount(accountId = 'ptd3_main', explicitRefreshToken = '') {
@@ -138,8 +155,10 @@ function formatAxiosError(err) {
   if (err?.response?.data) {
     const data = err.response.data;
     if (typeof data === 'string') return data.slice(0, 300);
+    if (Array.isArray(data.errors) && data.errors[0]?.message) return data.errors[0].message;
     if (data.error?.message) return `${data.error.message} (code ${data.error.code ?? 'n/a'})`;
     if (data.error?.code) return `${data.error.code}: ${data.error.message || ''}`.trim();
+    if (typeof data.error === 'string') return data.error.slice(0, 300);
     return JSON.stringify(data).slice(0, 300);
   }
   return err?.message || String(err);
@@ -159,7 +178,7 @@ async function downloadFromGoogleDrive(fileIdOrUrl, destPath) {
     responseType: 'stream',
     maxRedirects: 10,
     timeout: 120000,
-    headers: { 'User-Agent': 'OmniAlert-Hub-Publisher/1.2' },
+    headers: { 'User-Agent': 'PTD-AutoFlow-Publisher/1.4' },
   });
 
   const contentType = String(response.headers['content-type'] || '').toLowerCase();
@@ -181,6 +200,142 @@ async function downloadFromGoogleDrive(fileIdOrUrl, destPath) {
     throw new Error(`File tải về quá nhỏ hoặc rỗng (${stats.size} bytes).`);
   }
   return { fileId, filePath: destPath, fileSize: stats.size };
+}
+
+// --- Buffer GraphQL API (TikTok) ---
+async function bufferGraphQL(query, variables = {}) {
+  if (!BUFFER_API_KEY) throw new Error('Thiếu BUFFER_API_KEY trên Render.');
+  const res = await axios.post(
+    'https://api.buffer.com',
+    { query, variables },
+    {
+      headers: {
+        Authorization: `Bearer ${BUFFER_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      timeout: 30000,
+    }
+  );
+  const body = res.data || {};
+  if (Array.isArray(body.errors) && body.errors.length > 0) {
+    throw new Error(`Buffer GraphQL lỗi: ${body.errors[0].message || JSON.stringify(body.errors[0])}`);
+  }
+  return body.data || {};
+}
+
+async function getBufferOrganizationId() {
+  if (cachedBufferOrgId) return cachedBufferOrgId;
+  const data = await bufferGraphQL('query GetOrg { account { organizations { id name } } }');
+  const orgs = data?.account?.organizations || [];
+  if (!orgs.length || !orgs[0]?.id) {
+    throw new Error('Không tìm thấy organizationId trong tài khoản Buffer.');
+  }
+  cachedBufferOrgId = String(orgs[0].id).trim();
+  console.log(`[BUFFER] Đã lấy organizationId: ${cachedBufferOrgId} (${orgs[0].name || 'default'})`);
+  return cachedBufferOrgId;
+}
+
+async function uploadVideoAssetToBuffer(filePath, fileSize, orgId, filename = 'ptd_video.mp4') {
+  if (!BUFFER_API_KEY) throw new Error('Thiếu BUFFER_API_KEY trên Render.');
+  const safeName = filename.toLowerCase().endsWith('.mp4') ? filename : `${filename}.mp4`;
+  const metaB64 = (v) => Buffer.from(String(v), 'utf8').toString('base64');
+  const uploadMetadata = `filename ${metaB64(safeName)},organizationId ${metaB64(orgId)}`;
+
+  const fileBuffer = fs.readFileSync(filePath);
+  const res = await axios.post('https://uploads.buffer.com/uploads', fileBuffer, {
+    headers: {
+      Authorization: `Bearer ${BUFFER_API_KEY}`,
+      'Tus-Resumable': '1.0.0',
+      'Content-Type': 'application/offset+octet-stream',
+      'Upload-Length': String(fileSize),
+      'Upload-Metadata': uploadMetadata,
+      'Content-Length': String(fileSize),
+    },
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+    timeout: 180000,
+  });
+
+  const asset = res.data || {};
+  if (!asset.id) {
+    throw new Error(`Buffer upload không trả về asset id: ${JSON.stringify(asset).slice(0, 250)}`);
+  }
+  return asset;
+}
+
+async function publishTikTokViaBuffer({
+  filePath,
+  fileSize,
+  caption = '',
+  scheduledPublishTime = null,
+  channelId = BUFFER_TIKTOK_CHANNEL_ID,
+  jobId = 'ptd_video',
+}) {
+  if (!BUFFER_API_KEY) throw new Error('Thiếu BUFFER_API_KEY trên Render.');
+  if (!channelId) throw new Error('Thiếu BUFFER_TIKTOK_CHANNEL_ID trên Render.');
+
+  const orgId = await getBufferOrganizationId();
+  const safeFilename = `${String(jobId || 'ptd_video').replace(/[^a-zA-Z0-9_-]/g, '_')}.mp4`;
+  const asset = await uploadVideoAssetToBuffer(filePath, fileSize, orgId, safeFilename);
+
+  const safeCaption = limitHashtags(String(caption || '').trim(), 5).slice(0, 2200);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const isScheduled = scheduledPublishTime && Number(scheduledPublishTime) > nowSec + 120;
+
+  const input = {
+    text: safeCaption,
+    channelId,
+    schedulingType: 'automatic',
+    mode: isScheduled ? 'customScheduled' : 'shareNow',
+    assets: [
+      {
+        video: {
+          id: asset.id,
+          metadata: { thumbnailOffset: 1000 },
+        },
+      },
+    ],
+  };
+  if (isScheduled) {
+    input.dueAt = new Date(Number(scheduledPublishTime) * 1000).toISOString();
+  }
+
+  const mutation = `
+    mutation CreateTikTokPost($input: CreatePostInput!) {
+      createPost(input: $input) {
+        ... on PostActionSuccess {
+          post {
+            id
+            status
+            dueAt
+          }
+        }
+        ... on MutationError {
+          message
+        }
+      }
+    }
+  `;
+
+  const data = await bufferGraphQL(mutation, { input });
+  const payload = data?.createPost || {};
+  if (payload.message && !payload.post) {
+    throw new Error(`Buffer từ chối tạo bài TikTok: ${payload.message}`);
+  }
+  const post = payload.post;
+  if (!post || !post.id) {
+    throw new Error(`Buffer không trả về thông tin bài đăng: ${JSON.stringify(payload).slice(0, 250)}`);
+  }
+
+  return {
+    ok: true,
+    via: 'buffer',
+    mode: isScheduled ? 'scheduled' : 'shareNow',
+    publishId: post.id,
+    assetId: asset.id,
+    status: post.status || (isScheduled ? 'SCHEDULED' : 'SENDING'),
+    dueAt: post.dueAt || (isScheduled ? input.dueAt : null),
+  };
 }
 
 async function uploadFacebookReel({
@@ -340,7 +495,7 @@ async function uploadTikTokInboxDraft({
     }
   }
 
-  return { ok: true, publishId, status, statusError, note: 'Đã đẩy vào Hộp thư TikTok.' };
+  return { ok: true, via: 'direct_tiktok', publishId, status, statusError, note: 'Đã đẩy vào Hộp thư TikTok.' };
 }
 
 async function uploadTikTokDirectPost({
@@ -432,9 +587,8 @@ async function uploadTikTokDirectPost({
     }
   }
 
-  return { ok: true, mode: 'direct', privacyLevel: privacyLevel || 'SELF_ONLY', publishId, status, statusError };
+  return { ok: true, via: 'direct_tiktok', mode: 'direct', privacyLevel: privacyLevel || 'SELF_ONLY', publishId, status, statusError };
 }
-
 
 async function refreshYouTubeAccessToken(refreshToken) {
   if (!YOUTUBE_CLIENT_ID || !YOUTUBE_CLIENT_SECRET) {
@@ -482,14 +636,13 @@ async function uploadYouTubeShorts({
     cleanDesc = `${cleanDesc}\n\n#Shorts #PhuTaiDuc #HondaHaTinh`;
   }
 
-  // Step 1: Init resumable upload session
   const initRes = await axios.post(
     'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
     {
       snippet: {
         title: cleanTitle,
         description: cleanDesc,
-        categoryId: '2', // Autos & Vehicles
+        categoryId: '2',
         defaultLanguage: 'vi',
       },
       status: {
@@ -513,7 +666,6 @@ async function uploadYouTubeShorts({
     throw new Error('YouTube không trả về upload URL (resumable session).');
   }
 
-  // Step 2: Stream MP4 file bytes to upload URL
   const uploadRes = await axios.put(uploadUrl, fs.createReadStream(filePath), {
     headers: {
       'Content-Type': 'video/mp4',
@@ -567,7 +719,7 @@ async function publishApprovedVideo(job) {
   }
 
   inFlightJobs.add(lockKey);
-  const tempPath = path.join(os.tmpdir(), `omnialert_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`);
+  const tempPath = path.join(os.tmpdir(), `ptd_autoflow_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp4`);
 
   const result = {
     jobId: lockKey,
@@ -601,30 +753,40 @@ async function publishApprovedVideo(job) {
     }
 
     if (channels.tiktok) {
-      const ttTask = chCfg.tiktokPublishMode === 'direct'
-        ? uploadTikTokDirectPost({
+      const useBuffer = Boolean(BUFFER_API_KEY && chCfg.bufferTikTokChannelId);
+      const ttTask = useBuffer
+        ? publishTikTokViaBuffer({
             filePath: downloaded.filePath,
             fileSize: downloaded.fileSize,
             caption: tiktokCaption || fbCaption || title,
-            privacyLevel: chCfg.tiktokPrivacyLevel,
-            accountId: resolvedAccountId,
-            accessToken: chCfg.tiktokAccessToken,
-            refreshToken: chCfg.tiktokRefreshToken,
+            scheduledPublishTime,
+            channelId: chCfg.bufferTikTokChannelId,
+            jobId: lockKey,
           })
-        : uploadTikTokInboxDraft({
-            filePath: downloaded.filePath,
-            fileSize: downloaded.fileSize,
-            accountId: resolvedAccountId,
-            accessToken: chCfg.tiktokAccessToken,
-            refreshToken: chCfg.tiktokRefreshToken,
-          });
+        : (chCfg.tiktokPublishMode === 'direct'
+            ? uploadTikTokDirectPost({
+                filePath: downloaded.filePath,
+                fileSize: downloaded.fileSize,
+                caption: tiktokCaption || fbCaption || title,
+                privacyLevel: chCfg.tiktokPrivacyLevel,
+                accountId: resolvedAccountId,
+                accessToken: chCfg.tiktokAccessToken,
+                refreshToken: chCfg.tiktokRefreshToken,
+              })
+            : uploadTikTokInboxDraft({
+                filePath: downloaded.filePath,
+                fileSize: downloaded.fileSize,
+                accountId: resolvedAccountId,
+                accessToken: chCfg.tiktokAccessToken,
+                refreshToken: chCfg.tiktokRefreshToken,
+              }));
+
       tasks.push(
         ttTask
           .then((ttRes) => { result.tiktok = { attempted: true, ...ttRes }; })
           .catch((ttErr) => { result.tiktok = { attempted: true, ok: false, error: formatAxiosError(ttErr) }; })
       );
     }
-
 
     if (channels.youtube) {
       tasks.push(
@@ -659,11 +821,17 @@ async function publishApprovedVideo(job) {
     }
     if (result.tiktok.attempted) {
       if (result.tiktok.ok) {
-        const ttLabel = result.tiktok.mode === 'direct'
-          ? `TikTok Direct Post (${result.tiktok.privacyLevel})`
-          : 'TikTok Inbox Draft: Đã đẩy vào Hộp thư';
-        lines.push(`✅ ${ttLabel} (${result.tiktok.status})`);
-        lines.push(`   ↳ publish_id: ${result.tiktok.publishId}`);
+        if (result.tiktok.via === 'buffer') {
+          const modeLabel = result.tiktok.mode === 'scheduled' ? `Hẹn lịch (${result.tiktok.dueAt})` : 'Đăng ngay';
+          lines.push(`✅ TikTok qua Buffer (${modeLabel} · ${result.tiktok.status})`);
+          lines.push(`   ↳ Buffer post_id: ${result.tiktok.publishId}`);
+        } else {
+          const ttLabel = result.tiktok.mode === 'direct'
+            ? `TikTok Direct Post (${result.tiktok.privacyLevel})`
+            : 'TikTok Inbox Draft: Đã đẩy vào Hộp thư';
+          lines.push(`✅ ${ttLabel} (${result.tiktok.status})`);
+          lines.push(`   ↳ publish_id: ${result.tiktok.publishId}`);
+        }
       } else {
         lines.push(`❌ TikTok lỗi: ${result.tiktok.error}`);
       }
@@ -696,6 +864,7 @@ module.exports = {
   extractDriveFileId,
   downloadFromGoogleDrive,
   uploadFacebookReel,
+  publishTikTokViaBuffer,
   uploadTikTokInboxDraft,
   uploadTikTokDirectPost,
   sendTelegramNotification,
